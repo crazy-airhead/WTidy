@@ -37,11 +37,18 @@ final class AppLog {
         _ = try? handle?.seekToEnd()
     }
 
+    /// 时间戳精确到毫秒：排查拖拽识别这类时序问题时，秒级看不出先后
+    private let stampFormatter: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }()
+
     private func write(_ level: String, _ message: String) {
-        let stamp = ISO8601DateFormatter().string(from: Date())
-        let line = "\(stamp) [\(level)] \(message)\n"
+        let date = Date()
         queue.async { [weak self] in
             guard let self = self else { return }
+            let line = "\(self.stampFormatter.string(from: date)) [\(level)] \(message)\n"
             self.rotateIfNeeded()
             guard let data = line.data(using: .utf8) else { return }
             self.handle?.write(data)
@@ -49,10 +56,15 @@ final class AppLog {
     }
 
     private func rotateIfNeeded() {
-        guard let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
-              size > maxBytes else { return }
+        // 大小必须用现构造的 URL 取：resourceValues 的结果会缓存在 URL 实例上，
+        // 常量 url 第一次取过之后永远返回同一个值——曾导致第一次轮转后每写一行都误判超限，
+        // 日志永远只剩最后一行，排查问题时无历史可查
+        let size = (try? URL(fileURLWithPath: url.path).resourceValues(forKeys: [.fileSizeKey]))?.fileSize
+        guard let size, size > maxBytes else { return }
         handle?.closeFile()
-        try? FileManager.default.moveItem(at: url, to: URL(fileURLWithPath: url.path + ".old"))
+        let old = URL(fileURLWithPath: url.path + ".old")
+        try? FileManager.default.removeItem(at: old)   // moveItem 不覆盖已存在的目标
+        try? FileManager.default.moveItem(at: url, to: old)
         FileManager.default.createFile(atPath: url.path, contents: nil)
         handle = FileHandle(forWritingAtPath: url.path)
     }

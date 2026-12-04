@@ -11,11 +11,15 @@ import Carbon.HIToolbox
 @Suite(.serialized)
 @MainActor
 struct SettingsRenderTests {
+    init() {
+        TestDefaults.install()
+        LayoutStore.reset()
+    }
+
     @Test func settingsLayoutNumbers() {
         _ = NSApplication.shared
 
-        let controller = SettingsWindowController.shared
-        controller.present()
+        SettingsWindowController.present()
         guard let win = NSApp.windows.first(where: { $0.title == "WTidy 偏好设置" }) else {
             Issue.record("设置窗口未创建")
             return
@@ -95,8 +99,7 @@ struct SettingsRenderTests {
     /// 教训：视口顶距必须算上 clip bounds.origin（此前漏算导致误判「已顶对齐」）。
     @Test func layoutsPageTopAligned() {
         _ = NSApplication.shared
-        let controller = SettingsWindowController.shared
-        controller.present()
+        SettingsWindowController.present()
         guard let win = NSApp.windows.first(where: { $0.title == "WTidy 偏好设置" }),
               let tab = win.contentView?.subviews.compactMap({ $0 as? NSTabView }).first,
               let scroll = tab.tabViewItems[0].view as? NSScrollView,
@@ -141,7 +144,12 @@ struct SettingsRenderTests {
 
     /// 布局页列表行视图的公共取用：quarters 行视图（已做行内布局）
     private func quartersRowView(_ table: NSTableView) -> NSView? {
-        guard let qRow = LayoutStore.layouts.firstIndex(where: { $0.id == "quarters" }),
+        guard let qRow = LayoutStore.layouts.firstIndex(where: { $0.id == "quarters" }) else {
+            Issue.record("quarters 缺失")
+            return nil
+        }
+        // 行号越界时 AppKit 直接抛异常终止测试进程——先判界，报失败就够了
+        guard qRow < table.numberOfRows,
               let rowView = table.view(atColumn: 0, row: qRow, makeIfNecessary: true) else {
             Issue.record("quarters 行视图缺失")
             return nil
@@ -161,8 +169,7 @@ struct SettingsRenderTests {
     /// 不能把 628 当前提——测试进程的滚动条偏好随先后测试波动，实测两种都出现过）。
     @Test func layoutRowRecorderColumn() {
         _ = NSApplication.shared
-        let controller = SettingsWindowController.shared
-        controller.present()
+        SettingsWindowController.present()
         guard let win = NSApp.windows.first(where: { $0.title == "WTidy 偏好设置" }),
               let tab = win.contentView?.subviews.compactMap({ $0 as? NSTabView }).first,
               let scroll = tab.tabViewItems[0].view as? NSScrollView else {
@@ -240,8 +247,7 @@ struct SettingsRenderTests {
     /// 已录制态：录制钮回显组合文本、行尾 ✕ 出现且只有该行出现
     @Test func layoutRowRecorderRecordedState() {
         _ = NSApplication.shared
-        let controller = SettingsWindowController.shared
-        controller.present()
+        SettingsWindowController.present()
         guard let win = NSApp.windows.first(where: { $0.title == "WTidy 偏好设置" }),
               let tab = win.contentView?.subviews.compactMap({ $0 as? NSTabView }).first,
               let scroll = tab.tabViewItems[0].view as? NSScrollView else {

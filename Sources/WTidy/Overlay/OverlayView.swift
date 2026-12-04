@@ -1,15 +1,44 @@
 import AppKit
 
+/// 图标条上的一个布局图标
+struct OverlayStripItem: Equatable {
+    /// AppKit 全局屏幕坐标
+    var rect: CGRect
+    var layout: TidyLayout
+    /// 投影命中的区域下标
+    var activeRegion: Int?
+}
+
 /// Overlay 的全部绘制状态（矩形均为 AppKit 全局屏幕坐标，由 view 自行转换）
-struct OverlayModel {
-    /// 顶部布局缩略图条：每项 { 图标rect, 布局, 投影命中的区域下标 }
-    var strip: [(rect: CGRect, layout: TidyLayout, activeRegion: Int?)] = []
+struct OverlayModel: Equatable {
+    /// 顶部布局缩略图条
+    var strip: [OverlayStripItem] = []
     var hoveredStripIndex: Int? = nil
 
-    /// 展开态：整屏暗纱 + 当前布局分区落点预览
-    var veilRect: CGRect? = nil
+    /// 展开态：当前布局的分区落点预览（光标移入图标条选中布局后出现）。
+    /// 分区边框不在这里画，由 ZoneOutlineWindow 用图层画——那是独立窗口，撑多大进程里都不占位图
+    var previewScreen: CGRect? = nil
     var zones: [CGRect] = []
     var hoveredZoneIndex: Int? = nil
+
+    /// 图标条窗口要盖住的范围（全局屏幕坐标）：只有图标条那一条——
+    /// 窗口的后备位图按窗口大小分配：这块 2x 屏上整屏实测 45.6 MB，图标条那一条约 4 MB。
+    /// 没有可画的内容（比如按住 ⌥ 藏起了图标条）返回 nil
+    func coverage(on screenFrame: CGRect) -> CGRect? {
+        let strip = strip.reduce(CGRect.null) { $0.union($1.rect) }
+        guard !strip.isNull else { return nil }
+        return strip.insetBy(dx: -OverlayMetrics.stripHitInset, dy: -OverlayMetrics.stripHitInset)
+    }
+
+    /// 外观从自己变成 other 时要重画的地方（全局屏幕坐标）：新旧两边画过东西的区域都得来一遍。
+    /// 拖拽中每拍都会比对，外观没变就返回空
+    func rectsToRedraw(changingTo other: OverlayModel) -> [CGRect] {
+        var rects: [CGRect] = []
+        if strip != other.strip || hoveredStripIndex != other.hoveredStripIndex {
+            rects += (strip + other.strip).map(\.rect)
+        }
+        return rects
+    }
 }
 
 /// 翻转坐标的绘制视图。
@@ -18,8 +47,17 @@ struct OverlayModel {
 /// 选中布局后整屏显示落点预览；松手吸附。
 final class OverlayView: NSView {
     var model = OverlayModel() {
-        didSet { needsDisplay = true }
+        willSet { staleRects = model.rectsToRedraw(changingTo: newValue) }
+        didSet {
+            // 拖拽中每拍都会赋值：只重画有变化的地方，不整屏清空重画（整屏是 23 MB 的位图）
+            for rect in staleRects {
+                setNeedsDisplay(convert(rect).insetBy(dx: -OverlayView.redrawMargin, dy: -OverlayView.redrawMargin))
+            }
+        }
     }
+    private var staleRects: [CGRect] = []
+    /// 重画区域向外扩这么多：盖住描边的抗锯齿边，免得留下旧像素的毛边
+    private static let redrawMargin: CGFloat = 4
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -38,49 +76,31 @@ final class OverlayView: NSView {
 
     override var isFlipped: Bool { true }
 
-    override func draw(_ dirtyRect: NSRect) {
-        // 展开态（屏幕最终选择区）：不加蒙板、不填充——只画边框。
-        // 选中的分区 = 粗亮边框（黑外衬 4 + 白线 3）；未选中 = 细暗边框。
-        if model.veilRect != nil {
-            for (i, zone) in model.zones.enumerated() {
-                let z = convert(zone)
-                let hovered = (i == model.hoveredZoneIndex)
-                let path = NSBezierPath(roundedRect: z.insetBy(dx: 3, dy: 3),
-                                        xRadius: Design.Radius.zone, yRadius: Design.Radius.zone)
-                if hovered {
-                    let outer = NSBezierPath(roundedRect: z.insetBy(dx: 2, dy: 2),
-                                             xRadius: Design.Radius.zone, yRadius: Design.Radius.zone)
-                    Design.Color.zoneHoverShadow.setStroke()
-                    outer.lineWidth = 4
-                    outer.stroke()
-                    Design.Color.zoneHoverLine.setStroke()
-                    path.lineWidth = 3
-                    path.stroke()
-                } else {
-                    let outer = NSBezierPath(roundedRect: z.insetBy(dx: 2, dy: 2),
-                                             xRadius: Design.Radius.zone, yRadius: Design.Radius.zone)
-                    Design.Color.zoneIdleShadow.setStroke()
-                    outer.lineWidth = 2
-                    outer.stroke()
-                    Design.Color.zoneIdleLine.setStroke()
-                    path.lineWidth = 1.5
-                    path.stroke()
-                }
-            }
-        }
-
-        drawStrip()
+    /// dirtyRect 之外的区域不在重画范围内：那里的像素还是上一拍的，原样保留，不要动
+    private func needsDrawing(_ globalRect: CGRect, in dirtyRect: NSRect) -> Bool {
+        dirtyRect.intersects(convert(globalRect).insetBy(dx: -OverlayView.redrawMargin, dy: -OverlayView.redrawMargin))
     }
 
-    private func drawStrip() {
+    override func draw(_ dirtyRect: NSRect) {
+        // 局部重画：先把这个区域清成透明，再画落在里面的东西
+        NSColor.clear.setFill()
+        dirtyRect.fill(using: .copy)
+
+        drawStrip(dirtyRect)
+    }
+
+    private func drawStrip(_ dirtyRect: NSRect) {
         guard !model.strip.isEmpty else { return }
-        let rects = model.strip.map { convert($0.rect) }
+        // 只画落在重画区域里的图标
+        let indices = model.strip.indices.filter { needsDrawing(model.strip[$0].rect, in: dirtyRect) }
+        guard !indices.isEmpty else { return }
         // 图标条本体不画底卡/边框（原版语义：「背景」是每个布局图标的背景，不是整条的底）；
         // 每个图标各自铺底：默认背景=主题渐变，「使用桌面壁纸」=本屏壁纸+压暗蒙板
         let wallpaper = Prefs.stripBackground == 1 ? wallpaperImage() : nil
-        for (i, item) in model.strip.enumerated() {
+        for i in indices {
+            let item = model.strip[i]
             LayoutIconRenderer.draw(layout: item.layout,
-                                    in: rects[i],
+                                    in: convert(item.rect),
                                     flipped: true,   // 本视图翻转坐标
                                     hovered: i == model.hoveredStripIndex,
                                     showName: Prefs.showLayoutNames,
@@ -89,19 +109,12 @@ final class OverlayView: NSView {
         }
     }
 
-    /// 桌面壁纸缓存（key = 屏幕 UUID + 壁纸路径），避免 30Hz 重取；
-    /// 换壁纸后 URL 变化 → key 变化，旧条目自然失效，无需监听系统通知
-    private static var wallpaperCache: [String: NSImage] = [:]
-
+    /// 图标底色用的本屏壁纸缩略图（见 WallpaperThumbnail）：各屏共用一份，只有约 1 MB。
+    /// 还没解码好就先用主题底色，下一拍再换上
     private func wallpaperImage() -> NSImage? {
-        guard let win = window, let screen = win.screen ?? NSScreen.main else { return nil }
-        let uuid = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID ?? 0
-        guard let url = NSWorkspace.shared.desktopImageURL(for: screen) else { return nil }
-        let key = "\(uuid)-\(url.path)"
-        if let cached = Self.wallpaperCache[key] { return cached }
-        guard let image = NSImage(contentsOf: url) else { return nil }
-        Self.wallpaperCache[key] = image
-        return image
+        guard let win = window, let screen = win.screen ?? NSScreen.main,
+              let url = WallpaperThumbnail.url(for: screen) else { return nil }
+        return WallpaperThumbnail.cached(for: url)
     }
 
     /// 全局（屏幕）坐标 → 本视图坐标

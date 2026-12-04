@@ -50,6 +50,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         overlay.start()
+        // 图标底色用壁纸的话，缩略图先在后台解出来，第一次拖拽就有得用
+        if Prefs.stripBackground == 1 { WallpaperThumbnail.warmUp() }
 
         HotkeyManager.shared.actionHandler = { [weak self] action in
             self?.overlay.snapFrontmost(action)
@@ -166,7 +168,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - 菜单动作
 
     @objc private func openSettings() {
-        SettingsWindowController.shared.present()
+        SettingsWindowController.present()
     }
 
     @objc private func requestPermissions() {

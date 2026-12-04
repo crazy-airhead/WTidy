@@ -15,6 +15,7 @@ private func close(_ a: CGFloat, _ b: CGFloat, eps: CGFloat = 0.001) -> Bool {
 @Suite(.serialized)
 struct SnapEngineTests {
     init() {
+        TestDefaults.install()
         LayoutStore.reset()
     }
     // 模拟屏：1920×1080，可见区去掉顶部 25pt 菜单栏
@@ -256,10 +257,10 @@ struct SnapEngineTests {
 
     @Test func seedBuiltinRegionHotkeysForLegacyList() {
         // 旧版持久化列表（regionHotkeys 字段出现前写入）：内置布局空表 → 启动时一次性补默认
-        let savedMarker = UserDefaults.standard.object(forKey: "regionHotkeysSeeded.v2")
+        let savedMarker = LayoutStore.defaults.object(forKey: "regionHotkeysSeeded.v2")
         defer {
-            if let m = savedMarker { UserDefaults.standard.set(m, forKey: "regionHotkeysSeeded.v2") }
-            else { UserDefaults.standard.removeObject(forKey: "regionHotkeysSeeded.v2") }
+            if let m = savedMarker { LayoutStore.defaults.set(m, forKey: "regionHotkeysSeeded.v2") }
+            else { LayoutStore.defaults.removeObject(forKey: "regionHotkeysSeeded.v2") }
         }
         // 五种存量形态：
         // halves —— 从没录过 → 两个区域都补
@@ -275,8 +276,8 @@ struct SnapEngineTests {
          {"id":"narrowWide","name":"左 1/3 + 右 2/3","cols":3,"rows":1,"regions":[{"x1":2,"y1":1,"x2":3,"y2":1},{"x1":1,"y1":1,"x2":1,"y2":1}]},
          {"id":"custom-x","name":"我的","cols":6,"rows":6,"regions":[{"x1":2,"y1":2,"x2":5,"y2":5}]}]
         """
-        UserDefaults.standard.set(Data(legacy.utf8), forKey: "layoutList")
-        UserDefaults.standard.removeObject(forKey: "regionHotkeysSeeded.v2")
+        LayoutStore.defaults.set(Data(legacy.utf8), forKey: "layoutList")
+        LayoutStore.defaults.removeObject(forKey: "regionHotkeysSeeded.v2")
 
         LayoutStore.seedBuiltinRegionHotkeysIfNeeded()
 

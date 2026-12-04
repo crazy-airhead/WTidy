@@ -12,6 +12,8 @@ final class OverlayController: NSObject, WindowWatcherDelegate {
     let watcher = WindowWatcher()
 
     private var windows: [CGDirectDisplayID: OverlayWindow] = [:]
+    /// 展开预览时的分区边框窗口（只挂图层，不占位图），按屏各一个
+    private var outlineWindows: [CGDirectDisplayID: ZoneOutlineWindow] = [:]
     private var activeScreen: NSScreen?
     private var activeScreenNumber: CGDirectDisplayID = 0
     private var activeLayout: TidyLayout?
@@ -33,7 +35,24 @@ final class OverlayController: NSObject, WindowWatcherDelegate {
         watcher.delegate = self
     }
 
+    /// 兜底探测用的窗口实时位置（窗口服务器数据）
+    private let liveProbe = LiveWindowProbe()
+
     func start() {
+        // 兜底探测：定位与位移只用窗口服务器的实时数据（主线程，不碰 AX）；确认在拖之后
+        // 才异步取操作用的 AX 窗口——被拖的就是前台 app 的聚焦窗口，可否吸附也在那时一并查。
+        // 目标 app 正被拖动时 AX 读取很慢，绝不能放在主线程
+        watcher.env.locateWindow = { [weak self] cursor, press in
+            guard let self, let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                  pid != getpid() else { return nil }
+            return self.liveProbe.locate(cursor: cursor, press: press, pid: pid)
+        }
+        watcher.env.windowFrame = { [liveProbe] in liveProbe.frame() }
+        watcher.env.resolveWindow = { [weak self] completion in
+            self?.ax.resolveFrontmostWindow(completion: completion)
+        }
+        LiveWindowProbe.warmUp()
+        watcher.start()
         ax.start()
     }
 
@@ -42,16 +61,58 @@ final class OverlayController: NSObject, WindowWatcherDelegate {
     private func handleAXEvent(_ event: AccessibilityService.Event) {
         switch event {
         case .windowDidMove(let window):
-            guard let frame = window.nsFrame else { return }
-            watcher.registerMove(window, frame: frame)
+            // 通知只在用得上时才值得读 AX：左键按着，或已有会话在等位移。松手后的迟到通知
+            // （吸附动画、Chromium 系补发的）一律不读——目标 app 忙时一次读取几百毫秒，
+            // 攒成一串会把主线程卡住，下一次拖拽的兜底探测跟着停摆
+            guard watcher.acceptsMoves else {
+                watcher.noteDroppedMove(window)   // 只记 pid，不读 AX
+                return
+            }
+            guard !recentlyRejected(window) else { return }
+            let checkSnappable = watcher.phase == .idle   // 已有会话：起会话时查过了
+            ax.readMove(element: window.ref, pid: window.pid, checkSnappable: checkSnappable) { [weak self] sample in
+                guard let self else { return }
+                guard let frame = sample.frame else {
+                    self.logFrameFailure(sample.window)
+                    return
+                }
+                switch sample.snap {
+                case .rejected(let reason):
+                    self.recentRejection = (ref: sample.window.ref, until: Date() + 1)
+                    self.watcher.registerMove(sample.window, frame: frame, rejection: reason)
+                case .unknown where self.watcher.phase == .idle:
+                    break   // 没查过可否吸附却要起会话（请求时另有会话、送达时已结束）：留给下一条
+                default:
+                    self.watcher.registerMove(sample.window, frame: frame, rejection: nil)
+                }
+            }
 
         case .focusedWindowChanged(let window):
-            // 拖拽中途焦点切走 → 取消本次拖拽
-            if watcher.isActive {
+            // 拖拽中途焦点切走 → 取消本次拖拽。
+            // 报告的就是正在拖的窗口则不算切走：兜底先于通知链起拖时，监听链会在拖拽途中
+            // 才对准这个窗口（看门狗重挂同理），这时取消等于把已经出来的图标条收掉
+            if watcher.isActive, window.map({ !watcher.isDragging($0) }) ?? true {
                 AppLog.info("拖拽中焦点切换至 '\(window?.title ?? "nil")'，取消")
                 watcher.cancel()
             }
         }
+    }
+
+    /// 刚被判为不可吸附的窗口：1 秒内它的后续通知不必再去读 AX
+    private var recentRejection: (ref: AXUIElement, until: Date)?
+    private func recentlyRejected(_ window: AXWindow) -> Bool {
+        guard let recent = recentRejection, Date() < recent.until, CFEqual(recent.ref, window.ref) else { return false }
+        return true
+    }
+
+    /// moved 通知到了却读不到窗口位置：多为目标 app 主线程忙导致 AX 瞬时失败。
+    /// 拖拽期间每条通知都会经过这里，必须限频
+    private var lastFrameFailureLogAt = Date.distantPast
+    private func logFrameFailure(_ window: AXWindow) {
+        let now = Date()
+        guard now.timeIntervalSince(lastFrameFailureLogAt) > 2 else { return }
+        lastFrameFailureLogAt = now
+        AppLog.warn("收到移动通知但读不到窗口位置 pid=\(window.pid)")
     }
 
     // MARK: - WindowWatcherDelegate
@@ -89,7 +150,8 @@ final class OverlayController: NSObject, WindowWatcherDelegate {
             presentOverlay(on: screen, cursor: cursor)
             return
         }
-        updateHover(cursor: cursor)
+        guard let screen = activeScreen else { return }
+        render(updateHover(cursor: cursor), on: screen)
     }
 
     func dragDidEnd(cursor: CGPoint, window: AXWindow?) {
@@ -130,13 +192,38 @@ final class OverlayController: NSObject, WindowWatcherDelegate {
 
     private func presentOverlay(on screen: NSScreen, cursor: CGPoint) {
         computeStripRects(screen: screen)
-        updateHover(cursor: cursor)
-        window(for: screen).presentOverlay()
+        render(updateHover(cursor: cursor), on: screen)   // 仅图标条，落点预览待选中布局后出现
     }
 
-    private func updateHover(cursor: CGPoint) {
-        guard let screen = activeScreen else { return }
+    /// 把模型画到这块屏的覆盖层上。窗口只盖住有内容的那块（见 OverlayModel.coverage）；
+    /// 没有可画的（比如按住 ⌥ 藏起了图标条）就把窗口收起来
+    private func render(_ model: OverlayModel, on screen: NSScreen) {
+        let overlay = window(for: screen)
+        let view = overlay.overlayView
+        if let coverage = model.coverage(on: screen.frame) {
+            overlay.cover(coverage)   // 先定窗口的位置，之后标的待重画区域才对得上
+            // 拖拽中每拍都来：外观没变就不重绘（光标在屏内空处移动时图标条是静止的）
+            if view.model != model { view.model = model }
+            overlay.presentOverlay()
+        } else {
+            view.model = model
+            overlay.dismissOverlay()
+        }
+
+        // 展开预览的分区边框在另一个窗口上（只挂图层，进程里不占位图），排在图标条下面
+        if model.previewScreen != nil, !model.zones.isEmpty {
+            let outline = outlineWindow(for: screen)
+            outline.layout(zones: model.zones, hovered: model.hoveredZoneIndex)
+            outline.present(below: overlay.isVisible ? overlay : nil)
+        } else {
+            closeOutlines()
+        }
+    }
+
+    /// 算出这一拍的绘制状态（不碰窗口）
+    private func updateHover(cursor: CGPoint) -> OverlayModel {
         var model = OverlayModel()
+        guard let screen = activeScreen else { return model }
 
         let hoveredStrip = stripShouldShow ? stripIndex(at: cursor) : nil
         if let i = hoveredStrip, visibleLayouts.indices.contains(i) {
@@ -158,9 +245,9 @@ final class OverlayController: NSObject, WindowWatcherDelegate {
 
         if stripShouldShow {
             model.strip = stripRectsGlobal.indices.map { i in
-                (rect: stripRectsGlobal[i],
-                 layout: visibleLayouts[i],
-                 activeRegion: hoveredStrip == i ? activeZoneIndex : nil)
+                OverlayStripItem(rect: stripRectsGlobal[i],
+                                 layout: visibleLayouts[i],
+                                 activeRegion: hoveredStrip == i ? activeZoneIndex : nil)
             }
         } else {
             model.strip = []
@@ -168,12 +255,11 @@ final class OverlayController: NSObject, WindowWatcherDelegate {
         model.hoveredStripIndex = hoveredStrip
 
         if activeLayout != nil {
-            model.veilRect = screen.frame
+            model.previewScreen = screen.frame
             model.zones = zonesGlobal
             model.hoveredZoneIndex = activeZoneIndex
         }
-
-        window(for: screen).overlayView.model = model
+        return model
     }
 
     /// 图标条摆放：几何统一走 StripGeometry（与「定位」页预览共用，预览即真实）
@@ -204,16 +290,24 @@ final class OverlayController: NSObject, WindowWatcherDelegate {
         activeLayout = nil
         activeZoneIndex = nil
         zonesGlobal = []
-        for (_, w) in windows { w.dismissOverlay() }
-        if let s = activeScreen { window(for: s).overlayView.model = OverlayModel() }
+        // 关掉并放掉全部覆盖层窗口，不留缓存：只是隐藏的话，窗口会一直攥着自己的后备位图；
+        // 下次拖拽重新建（约 1ms）
+        for (_, overlay) in windows {
+            overlay.dismissOverlay()
+            overlay.close()
+        }
+        windows.removeAll()
+        closeOutlines()
         activeScreen = nil
     }
 
     /// 显示器热插拔时调用：丢弃全部窗口缓存（旧屏可能已不存在）
     func screenConfigurationChanged() {
         if watcher.isActive { watcher.cancel() } else { dismissAll() }
-        for (_, w) in windows { w.dismissOverlay() }
+        // 上面两条路径都会走到 dismissAll；这里兜底，确保旧屏上的窗口都已关掉
+        windows.values.forEach { $0.close() }
         windows.removeAll()
+        closeOutlines()
     }
 
     private func window(for screen: NSScreen) -> OverlayWindow {
@@ -222,6 +316,19 @@ final class OverlayController: NSObject, WindowWatcherDelegate {
         let w = OverlayWindow(screen: screen)
         windows[number] = w
         return w
+    }
+
+    private func outlineWindow(for screen: NSScreen) -> ZoneOutlineWindow {
+        let number = screenNumber(of: screen)
+        if let existing = outlineWindows[number] { return existing }
+        let w = ZoneOutlineWindow(frame: screen.frame)
+        outlineWindows[number] = w
+        return w
+    }
+
+    private func closeOutlines() {
+        outlineWindows.values.forEach { $0.close() }
+        outlineWindows.removeAll()
     }
 
     // MARK: - 快捷键路径

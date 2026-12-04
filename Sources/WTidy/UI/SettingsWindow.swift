@@ -22,9 +22,22 @@ final class PageStackView: NSStackView {
 /// —— 此前两版（手动约束 NSTabView、NSTabViewController）都因根视图缺少尺寸
 ///    约束而内容塌陷错位，教训：tab 容器一律用 frame + autoresizingMask。
 final class SettingsWindowController: NSObject, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate {
-    static let shared = SettingsWindowController()
+    /// 当前这一份。关窗即清掉：界面树本身约 5.5 MB，常驻单例会让「关掉设置后内存下不去」；
+    /// 系统控件框架的初始化（首次建控件时约 +15 MB）不随窗口释放，但那部分重建时也不用再付
+    static var current: SettingsWindowController?
 
-    private let window: NSWindow
+    /// 打开设置窗口：没有就建一个。关掉之后下次打开重建（约 50ms）
+    static func present() {
+        if let current = current {
+            current.show()
+            return
+        }
+        let controller = SettingsWindowController()
+        current = controller
+        controller.show()
+    }
+
+    let window: NSWindow   // 测试要能真 close（见 SettingsWindowTests）
     private let tabView = NSTabView()
 
     // 通用页控件
@@ -92,14 +105,18 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTableViewDat
         Prefs.stripMaxWidth = Double(maxWidthField.stringValue) ?? Prefs.stripMaxWidth
         Prefs.stripMargin = Double(marginField.stringValue) ?? Prefs.stripMargin
         refreshState()
-        window.orderOut(nil)
+        window.close()   // 顺带清掉 current，界面树随之释放
     }
 
-    func present() {
+    private func show() {
         refreshState()
         window.center()   // 每次打开都在屏幕居中（窗口创建于 (0,0)，不居中会落在主屏左下角）
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        if Self.current === self { Self.current = nil }
     }
 
     // MARK: - Tab 页构建
@@ -372,26 +389,37 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTableViewDat
         return item
     }
 
-    /// 背景图井预览：图标底色的两种铺法——默认主题深底 / 桌面壁纸+蒙板（预览即真实）
+    /// 背景图井预览：图标底色的两种铺法——默认主题深底 / 桌面壁纸+蒙板（预览即真实）。
+    /// 解码壁纸要几百毫秒，放到后台画，画完回主线程换图
+    private var backgroundWellGeneration = 0
     private func refreshBackgroundWell() {
-        let img = NSImage(size: NSSize(width: 220, height: 124))
-        img.lockFocus()
-        if Prefs.stripBackground == 1,
-           let screen = NSScreen.main,
-           let url = NSWorkspace.shared.desktopImageURL(for: screen),
-           let wallpaper = NSImage(contentsOf: url) {
-            wallpaper.draw(in: NSRect(origin: .zero, size: img.size),
+        let theme = StripTheme.at(Prefs.stripTheme)
+        let screen = NSScreen.main ?? NSScreen.screens.first
+        let wallpaper = Prefs.stripBackground == 1 ? screen.flatMap { WallpaperThumbnail.url(for: $0) } : nil
+        backgroundWellGeneration += 1
+        let generation = backgroundWellGeneration
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let size = NSSize(width: 220, height: 124)
+            let img = NSImage(size: size)
+            img.lockFocus()
+            if let wallpaper, let image = WallpaperThumbnail.load(wallpaper) {
+                image.draw(in: NSRect(origin: .zero, size: size),
                            from: .zero, operation: .sourceOver, fraction: 1)
-            // 与图标壁纸底叠同一条压暗蒙板
-            Design.Color.stripWallpaperVeil.setFill()
-            NSRect(origin: .zero, size: img.size).fill(using: .sourceOver)
-        } else {
-            // 默认背景 = 图标主题深底（随「图标条配色」联动）
-            let grad = NSGradient(colors: StripTheme.at(Prefs.stripTheme).bgColors)
-            grad?.draw(in: NSRect(origin: .zero, size: img.size), angle: 270)
+                // 与图标壁纸底叠同一条压暗蒙板
+                Design.Color.stripWallpaperVeil.setFill()
+                NSRect(origin: .zero, size: size).fill(using: .sourceOver)
+            } else {
+                // 默认背景 = 图标主题深底（随「图标条配色」联动）
+                let grad = NSGradient(colors: theme.bgColors)
+                grad?.draw(in: NSRect(origin: .zero, size: size), angle: 270)
+            }
+            img.unlockFocus()
+            DispatchQueue.main.async { [weak self] in
+                // 期间又刷新过（连点配色 / 背景）：这次的结果已过时
+                guard let self, generation == self.backgroundWellGeneration else { return }
+                self.bgWell.image = img
+            }
         }
-        img.unlockFocus()
-        bgWell.image = img
     }
 
     // MARK: - 定位页（原版 Positioning）

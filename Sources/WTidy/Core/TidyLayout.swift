@@ -141,6 +141,9 @@ struct TidyLayout: Codable, Equatable {
 enum LayoutStore {
     private static let key = "layoutList"
 
+    /// 测试注入隔离域用；产品代码里恒为 .standard
+    static var defaults: UserDefaults = .standard
+
     /// 历史迭代中的内置布局名称（46362f7 时代曾拆分为单区域条目，后合并为双区域）。
     /// 用户存储列表可能残留旧 id/旧名条目，id 本地化够不着 → 英文界面夹中文。
     private static let legacyBuiltinNames: Set<String> = ["左 1/3", "右 1/3", "左 2/3", "右 2/3"]
@@ -188,7 +191,7 @@ enum LayoutStore {
 
     static var layouts: [TidyLayout] {
         get {
-            if let data = UserDefaults.standard.data(forKey: key),
+            if let data = defaults.data(forKey: key),
                let list = try? JSONDecoder().decode([TidyLayout].self, from: data), !list.isEmpty {
                 return canonicalized(list)
             }
@@ -196,9 +199,9 @@ enum LayoutStore {
         }
         set {
             if let data = try? JSONEncoder().encode(newValue) {
-                UserDefaults.standard.set(data, forKey: key)
+                defaults.set(data, forKey: key)
                 // 写回的 JSON 一定带 regionHotkeys 字段：此后空表 = 用户主动清空，不再补种
-                UserDefaults.standard.set(true, forKey: seededKey)
+                defaults.set(true, forKey: seededKey)
                 NotificationCenter.default.post(name: .prefsChanged, object: nil)
             }
         }
@@ -216,7 +219,7 @@ enum LayoutStore {
     ///   被用户改掉的区域对不上内置表，自然不补
     /// - 用户已录的区域不动；默认组合被用户录到别处的跳过（用户录的优先）
     static func seedBuiltinRegionHotkeysIfNeeded() {
-        let defaults = UserDefaults.standard
+        let defaults = self.defaults
         guard defaults.object(forKey: seededKey) == nil else { return }
         defaults.set(true, forKey: seededKey)
         guard let data = defaults.data(forKey: key),

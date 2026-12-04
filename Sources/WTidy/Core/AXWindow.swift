@@ -4,10 +4,34 @@ import ApplicationServices
 
 // MARK: - AX 属性读写小工具
 
+// MARK: AX 调用耗时留痕
+//
+// 超过 slowAXThreshold 就记一条（限频每秒一条）。目标 app 忙碌时（正在被拖动的
+// Chromium 系尤其）一次读取可能要几百毫秒，是拖拽识别迟到的直接原因，出问题时要能从日志看到。
+private let slowAXThreshold: CFTimeInterval = 0.1
+private let slowAXLogLock = NSLock()
+private var lastSlowAXLogAt: CFTimeInterval = 0
+
+private func axLogIfSlow(_ kind: String, _ attribute: String, element: AXUIElement, startedAt: CFTimeInterval) {
+    let elapsed = CFAbsoluteTimeGetCurrent() - startedAt
+    guard elapsed > slowAXThreshold else { return }
+    slowAXLogLock.lock()
+    let now = CFAbsoluteTimeGetCurrent()
+    let due = now - lastSlowAXLogAt > 1
+    if due { lastSlowAXLogAt = now }
+    slowAXLogLock.unlock()
+    guard due else { return }
+    var pid: pid_t = 0
+    AXUIElementGetPid(element, &pid)
+    AppLog.warn("AX \(kind)缓慢 \(Int(elapsed * 1000))ms pid=\(pid) \(attribute)")
+}
+
 @discardableResult
 func axCopyValue(_ element: AXUIElement, _ attribute: String) -> CFTypeRef? {
+    let startedAt = CFAbsoluteTimeGetCurrent()
     var value: CFTypeRef?
     let err = AXUIElementCopyAttributeValue(element, attribute as CFString, &value)
+    axLogIfSlow("读取", attribute, element: element, startedAt: startedAt)
     guard err == .success else { return nil }
     return value
 }
@@ -48,14 +72,20 @@ func axAttributeSize(_ element: AXUIElement, _ attribute: String) -> CGSize? {
 func axSetPoint(_ element: AXUIElement, _ attribute: String, _ point: CGPoint) -> Bool {
     var p = point
     guard let value = AXValueCreate(.cgPoint, &p) else { return false }
-    return AXUIElementSetAttributeValue(element, attribute as CFString, value) == .success
+    let startedAt = CFAbsoluteTimeGetCurrent()
+    let ok = AXUIElementSetAttributeValue(element, attribute as CFString, value) == .success
+    axLogIfSlow("写入", attribute, element: element, startedAt: startedAt)
+    return ok
 }
 
 @discardableResult
 func axSetSize(_ element: AXUIElement, _ attribute: String, _ size: CGSize) -> Bool {
     var s = size
     guard let value = AXValueCreate(.cgSize, &s) else { return false }
-    return AXUIElementSetAttributeValue(element, attribute as CFString, value) == .success
+    let startedAt = CFAbsoluteTimeGetCurrent()
+    let ok = AXUIElementSetAttributeValue(element, attribute as CFString, value) == .success
+    axLogIfSlow("写入", attribute, element: element, startedAt: startedAt)
+    return ok
 }
 
 // MARK: - AXWindow
@@ -71,7 +101,18 @@ final class AXWindow {
         self.pid = pid
     }
 
-    var title: String? { axAttributeString(ref, kAXTitleAttribute) }
+    var title: String? {
+        titlePrefetched ? cachedTitle : axAttributeString(ref, kAXTitleAttribute)
+    }
+    private var cachedTitle: String?
+    private var titlePrefetched = false
+
+    /// 预读标题（给后台读取用）：之后主线程取 title 不必再发 AX 请求
+    func prefetchTitle() {
+        cachedTitle = axAttributeString(ref, kAXTitleAttribute)
+        titlePrefetched = true
+    }
+
     var role: String? { axAttributeString(ref, kAXRoleAttribute) }
     var subrole: String? { axAttributeString(ref, kAXSubroleAttribute) }
 
@@ -97,16 +138,19 @@ final class AXWindow {
 
     /// 窗口 frame（AppKit 全局坐标），读取失败返回 nil
     var nsFrame: CGRect? {
-        get {
-            guard let p = axAttributePoint(ref, kAXPositionAttribute),
-                  let s = axAttributeSize(ref, kAXSizeAttribute) else { return nil }
-            return ScreenGeometry.nsRect(fromAX: CGRect(origin: p, size: s),
-                                         primaryScreenHeight: ScreenGeometry.currentPrimaryHeight)
-        }
+        get { nsFrame(primaryHeight: ScreenGeometry.currentPrimaryHeight) }
         set {
             guard let rect = newValue else { return }
             setNSFrame(rect)
         }
+    }
+
+    /// 同 nsFrame，但坐标换算轴由调用方传入：NSScreen 只能在主线程访问，
+    /// 后台读取时由主线程先取好再传进来
+    func nsFrame(primaryHeight: CGFloat) -> CGRect? {
+        guard let p = axAttributePoint(ref, kAXPositionAttribute),
+              let s = axAttributeSize(ref, kAXSizeAttribute) else { return nil }
+        return ScreenGeometry.nsRect(fromAX: CGRect(origin: p, size: s), primaryScreenHeight: primaryHeight)
     }
 
     /// 写入 frame：先位置后尺寸，再做一次位置校正
